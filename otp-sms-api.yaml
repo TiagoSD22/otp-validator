@@ -1,0 +1,306 @@
+openapi: 3.0.3
+info:
+  title: OTP Phone Validation API
+  version: "1.0.0"
+  description: >
+    Issue and verify short-lived, single-use numeric OTPs delivered by SMS.
+    OTPs are 6-digit, cryptographically random, TTL default 300 seconds.
+    Server stores only hashed OTPs. Rate limits, resend cooldowns and single-use semantics are enforced.
+servers:
+  - url: https://api.example.com
+    description: Production
+tags:
+  - name: otp
+    description: OTP issuance and verification
+  - name: phone
+    description: Phone verification status and management
+
+components:
+  securitySchemes:
+    ClientApiKey:
+      type: apiKey
+      in: header
+      name: X-Client-ApiKey
+      description: Optional short-lived client key for non-user requests (rate-limiting, quota).
+    BearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+      description: Used for service or user authenticated endpoints (revoke, verify-status).
+  schemas:
+    ClientMeta:
+      type: object
+      description: Optional client metadata to aid logging and risk decisions.
+      properties:
+        ip:
+          type: string
+          format: ipv4
+        ua:
+          type: string
+        device_id:
+          type: string
+      additionalProperties: false
+    OtpRequest:
+      type: object
+      required:
+        - phone
+        - purpose
+      properties:
+        phone:
+          type: string
+          description: E.164 formatted phone number (e.g., +5511999999999)
+        purpose:
+          type: string
+          description: Purpose of OTP. Allowed values: signup, login, recovery, stepup
+        client_meta:
+          $ref: '#/components/schemas/ClientMeta'
+      additionalProperties: false
+    OtpRequestResponse:
+      type: object
+      properties:
+        request_id:
+          type: string
+          format: uuid
+        ttl_seconds:
+          type: integer
+          description: Time-to-live in seconds for the OTP
+      required:
+        - request_id
+        - ttl_seconds
+    OtpResend:
+      allOf:
+        - $ref: '#/components/schemas/OtpRequest'
+    OtpVerify:
+      type: object
+      required:
+        - phone
+        - otp
+        - purpose
+      properties:
+        phone:
+          type: string
+          description: E.164 formatted phone number
+        otp:
+          type: string
+          description: Numeric OTP submitted by user (e.g., "123456")
+        purpose:
+          type: string
+          description: Purpose must match the request (signup, login, recovery, stepup)
+        client_meta:
+          $ref: '#/components/schemas/ClientMeta'
+      additionalProperties: false
+    OtpVerifySuccess:
+      type: object
+      properties:
+        verified:
+          type: boolean
+          example: true
+        verification_token:
+          type: string
+          description: Short-lived token or JWT to represent verification success (policy dependent)
+      required:
+        - verified
+        - verification_token
+    RevokeRequest:
+      type: object
+      required:
+        - phone
+      properties:
+        phone:
+          type: string
+        reason:
+          type: string
+          description: Optional reason for revocation (e.g., user_request, admin_action)
+      additionalProperties: false
+    VerifyStatusResponse:
+      type: object
+      properties:
+        verified:
+          type: boolean
+        verified_at:
+          type: string
+          format: date-time
+      required:
+        - verified
+  responses:
+    BadRequest:
+      description: Invalid input or expired/missing OTP
+      content:
+        application/json:
+          schema:
+            type: object
+            properties:
+              error:
+                type: string
+    Unauthorized:
+      description: OTP mismatch or unauthorized
+      content:
+        application/json:
+          schema:
+            type: object
+            properties:
+              error:
+                type: string
+    TooManyRequests:
+      description: Rate limit or cooldown exceeded
+      content:
+        application/json:
+          schema:
+            type: object
+            properties:
+              error:
+                type: string
+    ProviderFailure:
+      description: SMS provider failure after retries
+      content:
+        application/json:
+          schema:
+            type: object
+            properties:
+              error:
+                type: string
+
+paths:
+  /v1/otp/request:
+    post:
+      tags:
+        - otp
+      summary: Issue an OTP and send via SMS
+      description: >
+        Validate phone and purpose, enforce per-phone and per-IP rate limits and resend cooldown.
+        Generate a CSPRNG 6-digit OTP, compute per-record HMAC/SHA256 (or bcrypt) and persist hashed OTP.
+        Send SMS via provider(s) and return request_id and TTL.
+      security:
+        - ClientApiKey: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/OtpRequest'
+      responses:
+        '202':
+          description: OTP accepted for delivery
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/OtpRequestResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '502':
+          $ref: '#/components/responses/ProviderFailure'
+
+  /v1/otp/resend:
+    post:
+      tags:
+        - otp
+      summary: Resend or reissue an OTP (respect cooldown)
+      description: >
+        Check resend cooldown (e.g., 60s) and daily caps. Policy may reuse existing valid OTP or generate a new one.
+      security:
+        - ClientApiKey: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/OtpResend'
+      responses:
+        '202':
+          description: Resend accepted
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/OtpRequestResponse'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '502':
+          $ref: '#/components/responses/ProviderFailure'
+
+  /v1/otp/verify:
+    post:
+      tags:
+        - otp
+      summary: Verify submitted OTP
+      description: >
+        Lookup latest unused OTP for phone+purpose. If expired or missing return 400.
+        Compute HMAC/SHA256 of submitted OTP with stored salt and compare in constant time.
+        On mismatch increment attempts and return 401. On match mark OTP used and return verification token.
+      security:
+        - ClientApiKey: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/OtpVerify'
+      responses:
+        '200':
+          description: OTP verified
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/OtpVerifySuccess'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+
+  /v1/otp/revoke:
+    post:
+      tags:
+        - otp
+      summary: Revoke outstanding OTPs for a phone
+      description: Mark outstanding unused OTPs as used and log reason. Requires service or user auth.
+      security:
+        - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RevokeRequest'
+      responses:
+        '204':
+          description: Revoked successfully
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  /v1/phone/verify-status:
+    get:
+      tags:
+        - phone
+      summary: Check phone verification status
+      description: Return whether the phone is verified. Keep response minimal to avoid account enumeration.
+      security:
+        - BearerAuth: []
+      parameters:
+        - name: phone
+          in: query
+          required: true
+          schema:
+            type: string
+            description: E.164 formatted phone number
+      responses:
+        '200':
+          description: Verification status
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/VerifyStatusResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+externalDocs:
+  description: Implementation notes (concise)
+  url: https://example.com/docs/otp-implementation-notes
